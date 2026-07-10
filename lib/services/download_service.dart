@@ -102,6 +102,69 @@ class DownloadService {
     return files;
   }
 
+  /// Renames a downloaded file in place. Keeps the original extension
+  /// regardless of what's typed, and refuses to overwrite an existing file.
+  Future<String> renameFile(String oldPath, String newName) async {
+    final oldFile = File(oldPath);
+    if (!await oldFile.exists()) {
+      throw Exception('ፋይሉ አልተገኘም (File not found)');
+    }
+
+    final dir = oldFile.parent.path;
+    final ext = oldPath.substring(oldPath.lastIndexOf('.'));
+    var safeName = newName.trim().replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    if (safeName.isEmpty) {
+      throw Exception('ስም ባዶ መሆን የለበትም (Name cannot be empty)');
+    }
+    if (!safeName.toLowerCase().endsWith(ext.toLowerCase())) {
+      safeName = '$safeName$ext';
+    }
+
+    final newPath = '$dir/$safeName';
+    if (newPath == oldPath) return oldPath;
+    if (await File(newPath).exists()) {
+      throw Exception('ይህ ስም ቀድሞውኑ ጥቅም ላይ ውሏል (A file with this name already exists)');
+    }
+
+    final renamed = await oldFile.rename(newPath);
+    return renamed.path;
+  }
+
+  /// Deletes a downloaded file from the app's own storage.
+  /// Note: this does not remove any copy already saved to the system
+  /// gallery via _saveToGallery — those live under the phone's own
+  /// Gallery/Movies management, separate from the app's library list.
+  Future<void> deleteFile(String path) async {
+    final file = File(path);
+    if (await file.exists()) {
+      await file.delete();
+    }
+  }
+
+  /// Copies a video/audio file picked from local device storage into the
+  /// app's own downloads folder, so it shows up in the in-app library.
+  Future<String> importLocalFile(String sourcePath) async {
+    final source = File(sourcePath);
+    if (!await source.exists()) {
+      throw Exception('ምንጭ ፋይል አልተገኘም (Source file not found)');
+    }
+
+    final savePath = await getSavePath();
+    final originalName = sourcePath.split('/').last;
+    var destPath = '$savePath/$originalName';
+
+    if (await File(destPath).exists()) {
+      final dotIndex = originalName.lastIndexOf('.');
+      final base = dotIndex > 0 ? originalName.substring(0, dotIndex) : originalName;
+      final ext = dotIndex > 0 ? originalName.substring(dotIndex) : '';
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      destPath = '$savePath/${base}_$ts$ext';
+    }
+
+    await source.copy(destPath);
+    return destPath;
+  }
+
   /// Pulls the playlist ID out of any URL shape — a pure playlist URL
   /// (youtube.com/playlist?list=PLxxx), or a watch URL that happens to be
   /// playing a video from within a playlist (youtube.com/watch?v=xxx&list=PLxxx).
