@@ -3,63 +3,102 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:video_player/video_player.dart';
 import 'package:chewie/chewie.dart';
+import 'package:screen_brightness/screen_brightness.dart';
 import '../services/download_service.dart';
 
 class MediaPlayerScreen extends StatefulWidget {
-  final DownloadedFile file;
-  const MediaPlayerScreen({super.key, required this.file});
+  final List<DownloadedFile> playlist;
+  final int initialIndex;
+
+  const MediaPlayerScreen({super.key, required this.playlist, this.initialIndex = 0});
+
+  /// Convenience constructor for playing one file with no playlist context
+  /// (e.g. right after a single download finishes).
+  MediaPlayerScreen.single({super.key, required DownloadedFile file})
+      : playlist = [file],
+        initialIndex = 0;
 
   @override
   State<MediaPlayerScreen> createState() => _MediaPlayerScreenState();
 }
 
 class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
+  final _downloadService = DownloadService();
+
+  late int _currentIndex;
   VideoPlayerController? _videoController;
   ChewieController? _chewieController;
   bool _loading = true;
   String? _error;
+  bool _audioOnlyMode = false;
 
-  // Simple state for the custom audio UI, kept in sync via the
-  // VideoPlayerController's own listener (_audioListener) rather than a timer.
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
   bool _isPlaying = false;
+  double _playbackSpeed = 1.0;
+
+  double _brightness = 0.5;
+  bool _showBrightnessSlider = false;
+
+  DownloadedFile get _currentFile => widget.playlist[_currentIndex];
+  bool get _hasPrevious => _currentIndex > 0;
+  bool get _hasNext => _currentIndex < widget.playlist.length - 1;
 
   @override
   void initState() {
     super.initState();
-    _initPlayer();
+    _currentIndex = widget.initialIndex;
+    _initBrightness();
+    _loadCurrent();
   }
 
-  Future<void> _initPlayer() async {
+  Future<void> _initBrightness() async {
     try {
-      final controller = VideoPlayerController.file(File(widget.file.path));
-      await controller.initialize();
+      final b = await ScreenBrightness().current;
+      if (mounted) setState(() => _brightness = b);
+    } catch (_) {
+      // Not all devices/emulators support reading brightness — harmless.
+    }
+  }
 
+  Future<void> _loadCurrent() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+
+    await _disposeControllers();
+
+    try {
+      final controller = VideoPlayerController.file(File(_currentFile.path));
+      await controller.initialize();
       if (!mounted) return;
 
-      if (widget.file.isAudio) {
-        _videoController = controller;
-        _duration = controller.value.duration;
-        controller.addListener(_audioListener);
-        setState(() => _loading = false);
-      } else {
-        _videoController = controller;
-        _chewieController = ChewieController(
-          videoPlayerController: controller,
-          autoPlay: true,
-          looping: false,
-          allowFullScreen: true,
-          allowMuting: true,
-          materialProgressColors: ChewieProgressColors(
-            playedColor: Colors.red.shade600,
-            handleColor: Colors.red.shade600,
-            bufferedColor: Colors.red.shade100,
-            backgroundColor: Colors.grey.shade300,
-          ),
-        );
-        setState(() => _loading = false);
-      }
+      controller.addListener(_onControllerUpdate);
+      await controller.setPlaybackSpeed(_playbackSpeed);
+
+      _videoController = controller;
+      _duration = controller.value.duration;
+
+      _chewieController = ChewieController(
+        videoPlayerController: controller,
+        autoPlay: true,
+        looping: false,
+        allowFullScreen: true,
+        allowMuting: true,
+        playbackSpeeds: const [0.5, 0.75, 1.0, 1.25, 1.5, 2.0],
+        materialProgressColors: ChewieProgressColors(
+          playedColor: Colors.red.shade600,
+          handleColor: Colors.red.shade600,
+          bufferedColor: Colors.red.shade100,
+          backgroundColor: Colors.grey.shade300,
+        ),
+      );
+
+      setState(() {
+        _audioOnlyMode = _currentFile.isAudio;
+        _loading = false;
+      });
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -69,7 +108,7 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
     }
   }
 
-  void _audioListener() {
+  void _onControllerUpdate() {
     final controller = _videoController;
     if (controller == null || !mounted) return;
     setState(() {
@@ -79,6 +118,26 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
     });
   }
 
+  Future<void> _disposeControllers() async {
+    _videoController?.removeListener(_onControllerUpdate);
+    _chewieController?.dispose();
+    await _videoController?.dispose();
+    _chewieController = null;
+    _videoController = null;
+  }
+
+  void _playNext() {
+    if (!_hasNext) return;
+    setState(() => _currentIndex++);
+    _loadCurrent();
+  }
+
+  void _playPrevious() {
+    if (!_hasPrevious) return;
+    setState(() => _currentIndex--);
+    _loadCurrent();
+  }
+
   void _togglePlayPause() {
     final controller = _videoController;
     if (controller == null) return;
@@ -86,6 +145,101 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
       controller.pause();
     } else {
       controller.play();
+    }
+  }
+
+  Future<void> _setSpeed(double speed) async {
+    await _videoController?.setPlaybackSpeed(speed);
+    if (mounted) setState(() => _playbackSpeed = speed);
+  }
+
+  Future<void> _setBrightness(double value) async {
+    setState(() => _brightness = value);
+    try {
+      await ScreenBrightness().setScreenBrightness(value);
+    } catch (_) {}
+  }
+
+  Future<void> _rename() async {
+    final controller = TextEditingController(text: _currentFile.name);
+    final newName = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('ስም ቀይር (Rename)', style: GoogleFonts.notoSansEthiopic()),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: const InputDecoration(border: OutlineInputBorder()),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('ተወው (Cancel)'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, controller.text.trim()),
+            child: const Text('አስቀምጥ (Save)'),
+          ),
+        ],
+      ),
+    );
+
+    if (newName == null || newName.isEmpty || !mounted) return;
+
+    try {
+      final newPath = await _downloadService.renameFile(_currentFile.path, newName);
+      if (!mounted) return;
+      setState(() {
+        widget.playlist[_currentIndex] = DownloadedFile(
+          path: newPath,
+          name: newPath.split('/').last,
+          sizeBytes: _currentFile.sizeBytes,
+          modified: _currentFile.modified,
+          isAudio: _currentFile.isAudio,
+        );
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('ስም ተቀይሯል (Renamed)'), backgroundColor: Colors.green),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.toString().replaceAll('Exception: ', '')), backgroundColor: Colors.red),
+      );
+    }
+  }
+
+  Future<void> _delete() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('ማጥፋት? (Delete?)', style: GoogleFonts.notoSansEthiopic()),
+        content: Text('${_currentFile.name}\n\nይህ እርምጃ መመለስ አይቻልም (This cannot be undone)'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('ተወው (Cancel)'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('አጥፋ (Delete)'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+
+    try {
+      await _downloadService.deleteFile(_currentFile.path);
+      if (!mounted) return;
+      Navigator.pop(context, true); // tell the library screen to refresh
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.toString().replaceAll('Exception: ', '')), backgroundColor: Colors.red),
+      );
     }
   }
 
@@ -100,41 +254,160 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: widget.file.isAudio ? Colors.grey.shade50 : Colors.black,
+      backgroundColor: _audioOnlyMode ? Colors.grey.shade50 : Colors.black,
       appBar: AppBar(
-        backgroundColor: widget.file.isAudio ? Colors.red.shade600 : Colors.black,
+        backgroundColor: _audioOnlyMode ? Colors.red.shade600 : Colors.black,
         foregroundColor: Colors.white,
         title: Text(
-          widget.file.name,
+          _currentFile.name,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: GoogleFonts.notoSansEthiopic(fontSize: 15),
         ),
+        actions: _loading || _error != null
+            ? null
+            : [
+                IconButton(
+                  icon: Icon(_audioOnlyMode ? Icons.videocam_rounded : Icons.headphones_rounded),
+                  tooltip: _audioOnlyMode ? 'ቪዲዮ አሳይ (Show video)' : 'እንደ ኦዲዮ አዳምጥ (Listen as audio)',
+                  onPressed: _currentFile.isAudio ? null : () => setState(() => _audioOnlyMode = !_audioOnlyMode),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.brightness_6_rounded),
+                  tooltip: 'ብርሃን (Brightness)',
+                  onPressed: () => setState(() => _showBrightnessSlider = !_showBrightnessSlider),
+                ),
+                PopupMenuButton<double>(
+                  icon: const Icon(Icons.speed_rounded),
+                  tooltip: 'ፍጥነት (Speed)',
+                  onSelected: _setSpeed,
+                  itemBuilder: (context) => [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+                      .map((s) => PopupMenuItem(
+                            value: s,
+                            child: Text('${s}x${s == _playbackSpeed ? '  ✓' : ''}'),
+                          ))
+                      .toList(),
+                ),
+                PopupMenuButton<String>(
+                  icon: const Icon(Icons.more_vert),
+                  onSelected: (value) {
+                    if (value == 'rename') _rename();
+                    if (value == 'delete') _delete();
+                  },
+                  itemBuilder: (context) => [
+                    const PopupMenuItem(
+                      value: 'rename',
+                      child: Row(children: [
+                        Icon(Icons.edit, size: 18),
+                        SizedBox(width: 8),
+                        Text('ስም ቀይር (Rename)'),
+                      ]),
+                    ),
+                    const PopupMenuItem(
+                      value: 'delete',
+                      child: Row(children: [
+                        Icon(Icons.delete, size: 18, color: Colors.red),
+                        SizedBox(width: 8),
+                        Text('አጥፋ (Delete)'),
+                      ]),
+                    ),
+                  ],
+                ),
+              ],
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.error_outline, color: Colors.red.shade400, size: 48),
-                        const SizedBox(height: 12),
-                        Text(_error!, textAlign: TextAlign.center, style: TextStyle(color: Colors.red.shade700)),
-                      ],
+              ? _buildError()
+              : Stack(
+                  children: [
+                    Center(
+                      child: _audioOnlyMode
+                          ? _buildAudioPlayer()
+                          : AspectRatio(
+                              aspectRatio: _videoController!.value.aspectRatio,
+                              child: Chewie(controller: _chewieController!),
+                            ),
                     ),
+                    if (_showBrightnessSlider) _buildBrightnessOverlay(),
+                    if (widget.playlist.length > 1 && !_audioOnlyMode) _buildVideoNavArrows(),
+                  ],
+                ),
+    );
+  }
+
+  Widget _buildVideoNavArrows() {
+    return Positioned(
+      top: 8,
+      left: 8,
+      right: 8,
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          _hasPrevious ? _roundIconButton(Icons.skip_previous_rounded, _playPrevious) : const SizedBox(width: 40),
+          _hasNext ? _roundIconButton(Icons.skip_next_rounded, _playNext) : const SizedBox(width: 40),
+        ],
+      ),
+    );
+  }
+
+  Widget _roundIconButton(IconData icon, VoidCallback onTap) {
+    return CircleAvatar(
+      radius: 20,
+      backgroundColor: Colors.black45,
+      child: IconButton(icon: Icon(icon, color: Colors.white, size: 20), onPressed: onTap),
+    );
+  }
+
+  Widget _buildError() {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.error_outline, color: Colors.red.shade400, size: 48),
+            const SizedBox(height: 12),
+            Text(_error!, textAlign: TextAlign.center, style: TextStyle(color: Colors.red.shade700)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBrightnessOverlay() {
+    return Positioned(
+      right: 16,
+      top: 16,
+      bottom: 16,
+      child: Container(
+        width: 48,
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        decoration: BoxDecoration(
+          color: Colors.black54,
+          borderRadius: BorderRadius.circular(24),
+        ),
+        child: Column(
+          children: [
+            const Icon(Icons.brightness_high, color: Colors.white, size: 18),
+            Expanded(
+              child: RotatedBox(
+                quarterTurns: 3,
+                child: SliderTheme(
+                  data: SliderTheme.of(context).copyWith(trackHeight: 3),
+                  child: Slider(
+                    value: _brightness.clamp(0.0, 1.0),
+                    activeColor: Colors.white,
+                    inactiveColor: Colors.white24,
+                    onChanged: _setBrightness,
                   ),
-                )
-              : widget.file.isAudio
-                  ? _buildAudioPlayer()
-                  : Center(
-                      child: AspectRatio(
-                        aspectRatio: _videoController!.value.aspectRatio,
-                        child: Chewie(controller: _chewieController!),
-                      ),
-                    ),
+                ),
+              ),
+            ),
+            const Icon(Icons.brightness_low, color: Colors.white, size: 18),
+          ],
+        ),
+      ),
     );
   }
 
@@ -160,7 +433,7 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
           ),
           const SizedBox(height: 40),
           Text(
-            widget.file.name,
+            _currentFile.name,
             textAlign: TextAlign.center,
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
@@ -196,6 +469,8 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
+              if (_hasPrevious)
+                IconButton(iconSize: 32, icon: const Icon(Icons.skip_previous_rounded), onPressed: _playPrevious),
               IconButton(
                 iconSize: 36,
                 icon: const Icon(Icons.replay_10_rounded),
@@ -204,7 +479,7 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
                   _videoController?.seekTo(target < Duration.zero ? Duration.zero : target);
                 },
               ),
-              const SizedBox(width: 16),
+              const SizedBox(width: 8),
               Container(
                 decoration: BoxDecoration(color: Colors.red.shade600, shape: BoxShape.circle),
                 child: IconButton(
@@ -214,7 +489,7 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
                   onPressed: _togglePlayPause,
                 ),
               ),
-              const SizedBox(width: 16),
+              const SizedBox(width: 8),
               IconButton(
                 iconSize: 36,
                 icon: const Icon(Icons.forward_10_rounded),
@@ -223,6 +498,8 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
                   _videoController?.seekTo(target > _duration ? _duration : target);
                 },
               ),
+              if (_hasNext)
+                IconButton(iconSize: 32, icon: const Icon(Icons.skip_next_rounded), onPressed: _playNext),
             ],
           ),
         ],
@@ -232,7 +509,8 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
 
   @override
   void dispose() {
-    _videoController?.removeListener(_audioListener);
+    ScreenBrightness().resetScreenBrightness().catchError((_) {});
+    _videoController?.removeListener(_onControllerUpdate);
     _chewieController?.dispose();
     _videoController?.dispose();
     super.dispose();
