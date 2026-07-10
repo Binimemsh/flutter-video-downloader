@@ -471,7 +471,7 @@ class _VideoDownloadScreenState extends State<VideoDownloadScreen> {
                             Navigator.push(
                               context,
                               MaterialPageRoute(
-                                builder: (_) => MediaPlayerScreen(
+                                builder: (_) => MediaPlayerScreen.single(
                                   file: DownloadedFile(
                                     path: _savedPath!,
                                     name: _savedPath!.split('/').last,
