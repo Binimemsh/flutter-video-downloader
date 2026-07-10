@@ -127,7 +127,7 @@ class _PlaylistDownloadScreenState extends State<PlaylistDownloadScreen> {
             Navigator.push(
               context,
               MaterialPageRoute(
-                builder: (_) => MediaPlayerScreen(
+                builder: (_) => MediaPlayerScreen.single(
                   file: DownloadedFile(
                     path: path,
                     name: path.split('/').last,
