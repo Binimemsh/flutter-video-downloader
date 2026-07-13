@@ -215,20 +215,27 @@ class DownloadService {
   /// Searches YouTube for videos matching a text query — lets the user pick
   /// something by name instead of needing to already have a link.
   Future<List<VideoSearchInfo>> searchVideos(String query) async {
-    try {
-      final results = await _yt.search.getVideos(query);
-      return results
-          .map((v) => VideoSearchInfo(
-                id: v.id.value,
-                title: v.title,
-                author: v.author,
-                duration: v.duration,
-                thumbnailUrl: v.thumbnails.mediumResUrl,
-              ))
-          .toList();
-    } catch (e) {
-      throw Exception('ፍለጋ አልተሳካም (Search failed): $e');
+    Object? lastError;
+    // Retry once — a ClientException here is most often a transient network
+    // hiccup (dropped wifi/mobile data mid-request), not a code bug.
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        final results = await _yt.search.getVideos(query);
+        return results
+            .map((v) => VideoSearchInfo(
+                  id: v.id.value,
+                  title: v.title,
+                  author: v.author,
+                  duration: v.duration,
+                  thumbnailUrl: v.thumbnails.mediumResUrl,
+                ))
+            .toList();
+      } catch (e) {
+        lastError = e;
+        if (attempt == 0) await Future.delayed(const Duration(seconds: 1));
+      }
     }
+    throw Exception('ፍለጋ አልተሳካም (Search failed) — የኢንተርኔት ግንኙነትዎን ያረጋግጡ (check your internet connection): $lastError');
   }
 
   /// Returns a writable directory to stage videos in before they're copied

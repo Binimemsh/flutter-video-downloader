@@ -4,6 +4,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:video_player/video_player.dart';
 import 'package:chewie/chewie.dart';
 import 'package:screen_brightness/screen_brightness.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 import '../services/download_service.dart';
 
 class MediaPlayerScreen extends StatefulWidget {
@@ -86,6 +87,10 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
         looping: false,
         allowFullScreen: true,
         allowMuting: true,
+        // Keep the screen on while watching video — without this, the OS's
+        // normal screen-timeout kicks in mid-playback and can stop/detach
+        // the video surface, which looked like "the video turns off".
+        allowedScreenSleep: false,
         playbackSpeeds: const [0.5, 0.75, 1.0, 1.25, 1.5, 2.0],
         materialProgressColors: ChewieProgressColors(
           playedColor: Colors.red.shade600,
@@ -99,6 +104,7 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
         _audioOnlyMode = _currentFile.isAudio;
         _loading = false;
       });
+      _updateWakelock();
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -243,6 +249,20 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
     }
   }
 
+  /// Video: keep the screen on so playback doesn't get interrupted by the
+  /// OS timing out the display. Audio: explicitly release the wakelock so
+  /// the screen is free to sleep normally (saving battery) while playback
+  /// continues underneath — video_player doesn't stop just because the
+  /// screen went dark, only if something forces the screen to stay pinned
+  /// in a state that conflicts with normal sleep.
+  void _updateWakelock() {
+    if (_audioOnlyMode) {
+      WakelockPlus.disable();
+    } else {
+      WakelockPlus.enable();
+    }
+  }
+
   String _formatDuration(Duration d) {
     final h = d.inHours;
     final m = d.inMinutes % 60;
@@ -270,7 +290,12 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
                 IconButton(
                   icon: Icon(_audioOnlyMode ? Icons.videocam_rounded : Icons.headphones_rounded),
                   tooltip: _audioOnlyMode ? 'ቪዲዮ አሳይ (Show video)' : 'እንደ ኦዲዮ አዳምጥ (Listen as audio)',
-                  onPressed: _currentFile.isAudio ? null : () => setState(() => _audioOnlyMode = !_audioOnlyMode),
+                  onPressed: _currentFile.isAudio
+                      ? null
+                      : () => setState(() {
+                            _audioOnlyMode = !_audioOnlyMode;
+                            _updateWakelock();
+                          }),
                 ),
                 IconButton(
                   icon: const Icon(Icons.brightness_6_rounded),
@@ -509,6 +534,7 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
 
   @override
   void dispose() {
+    WakelockPlus.disable();
     ScreenBrightness().resetScreenBrightness().catchError((_) {});
     _videoController?.removeListener(_onControllerUpdate);
     _chewieController?.dispose();
