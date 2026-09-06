@@ -9,33 +9,49 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  cupertino_icons: ^1.0.6
-  path_provider: ^2.1.1
-  permission_handler: ^11.1.0
-  dio: ^5.3.2
-  intl: ^0.19.0
-  shared_preferences: ^2.2.2
-  google_fonts: ^6.1.0
-  flutter_animate: ^4.3.0
-  open_filex: ^4.3.4
-  http: ^1.1.0
-  youtube_explode_dart: ^3.0.0
-  gal: ^2.3.0
-  url_launcher: ^6.2.0
-  video_player: ^2.9.1
-  chewie: ^1.8.5
-  file_picker: ^10.3.10
-  screen_brightness: ^2.1.11
-  wakelock_plus: ^1.6.1
+
+  # UI & Core
+  cupertino_icons: ^1.0.8
+  google_fonts: ^6.2.1
+  flutter_animate: ^4.5.0
+
+  # Storage & Permissions
+  shared_preferences: ^2.3.5
+  path_provider: ^2.1.5
+  permission_handler: ^11.3.1  # Keep at 11.x to avoid conflicts
+
+  # Networking
+  http: ^1.2.2
+  dio: ^5.7.0
+  youtube_explode_dart: ^3.1.0
+
+  # File Handling
+  open_filex: ^4.5.0
+  file_picker: ^12.2.0  # Version 8.x works with wakelock_plus
+
+  # Video
+  chewie: ^1.8.5  # Compatible with file_picker 8.x
+  video_player: ^2.9.2  # Compatible with file_picker 8.x
+
+  # Audio — background-capable playback (screen-lock-proof "listen as audio"
+  # mode and standalone audio files), replacing plain video_player audio.
+  just_audio: ^0.9.40
+  just_audio_background: ^0.0.1-beta.13
+
+  # Utilities
+  intl: ^0.19.0  # Keep at 0.19.x for compatibility
+  url_launcher: ^6.3.1
+  wakelock_plus: ^1.2.10  # Compatible with file_picker 8.x
+
+  # Gallery/Media
+  gal: ^2.3.3
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-  flutter_lints: ^3.0.0
+  flutter_lints: ^4.0.0  # Use 4.x for stability
 
 flutter:
   uses-material-design: true
-  
-  # Add your assets here
   assets:
     - assets/profile.jpg

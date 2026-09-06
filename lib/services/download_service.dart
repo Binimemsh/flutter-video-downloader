@@ -3,6 +3,16 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart' as yt;
 import 'package:gal/gal.dart';
+import 'permission_service.dart';
+
+/// A friendly, already-translated error — screens can show `.message`
+/// (or just `toString()`) directly without further parsing.
+class AppException implements Exception {
+  final String message;
+  AppException(this.message);
+  @override
+  String toString() => message;
+}
 
 typedef ProgressCallback = void Function(double progress);
 
@@ -50,210 +60,263 @@ class DownloadedFile {
   }
 }
 
-/// Handles saving downloaded videos to disk.
-///
-/// Supports two sources:
-/// 1. Direct video file links (.mp4, .webm, etc.) — plain HTTP streaming download.
-/// 2. YouTube links — resolved via youtube_explode_dart, which parses the
-///    YouTube page/player response to find the actual media stream URLs.
-///    (YouTube pages never serve raw video bytes at the watch URL itself —
-///    that's why a plain HTTP GET on a youtube.com link only ever downloads HTML.)
+/// Handles saving downloaded videos to disk, plus previewing, searching,
+/// and cache management. Every public method here either succeeds or throws
+/// an [AppException] with a message that's already safe to show the user.
 class DownloadService {
   final yt.YoutubeExplode _yt = yt.YoutubeExplode();
+  final PermissionService _permissions = PermissionService();
+
+  static const _audioExtensions = ['.mp3', '.m4a', '.aac', '.wav', '.ogg'];
 
   bool isPlaylistUrl(String url) {
     final u = url.toLowerCase();
     return u.contains('list=') || u.contains('/playlist');
   }
 
-  static const _audioExtensions = ['.mp3', '.m4a', '.aac', '.wav', '.ogg'];
+  /// Retries a transient-failure-prone operation with a short linear
+  /// backoff, so a dropped wifi packet doesn't immediately surface as a
+  /// hard error. This is the app's core recovery mechanism for network calls.
+  Future<T> _withRetry<T>(Future<T> Function() action, {int attempts = 3}) async {
+    Object? lastError;
+    for (var i = 0; i < attempts; i++) {
+      try {
+        return await action();
+      } on AppException {
+        rethrow; // Already a clean, user-facing error — don't mask it by retrying blindly.
+      } catch (e) {
+        lastError = e;
+        if (i < attempts - 1) {
+          await Future.delayed(Duration(seconds: 1 + i));
+        }
+      }
+    }
+    throw AppException(_friendlyNetworkError(lastError));
+  }
 
-  /// Lists every file this app has saved (in its own storage folder),
-  /// newest first, for the in-app library/player screen.
+  String _friendlyNetworkError(Object? e) {
+    final s = e.toString();
+    if (s.contains('SocketException') || s.contains('Failed host lookup')) {
+      return 'የኢንተርኔት ግንኙነት የለም (No internet connection) — እባክዎ ያረጋግጡ እና እንደገና ይሞክሩ';
+    }
+    if (s.contains('TimeoutException') || s.contains('timed out')) {
+      return 'ጊዜው አልቋል (Request timed out) — እባክዎ እንደገና ይሞክሩ';
+    }
+    return 'ችግር ተፈጥሯል (Something went wrong): ${s.replaceAll('Exception: ', '')}';
+  }
+
+  /// Lists every file this app has saved, newest first.
   Future<List<DownloadedFile>> listDownloadedFiles() async {
-    final savePath = await getSavePath();
-    final dir = Directory(savePath);
-    if (!await dir.exists()) return [];
+    try {
+      final savePath = await getSavePath();
+      final dir = Directory(savePath);
+      if (!await dir.exists()) return [];
 
-    final entries = await dir.list().toList();
-    final files = <DownloadedFile>[];
+      final entries = await dir.list().toList();
+      final files = <DownloadedFile>[];
 
-    for (final entry in entries) {
-      if (entry is! File) continue;
-      final ext = entry.path.toLowerCase().substring(entry.path.lastIndexOf('.'));
-      final isMedia = ext == '.mp4' ||
-          ext == '.webm' ||
-          ext == '.mov' ||
-          ext == '.mkv' ||
-          _audioExtensions.contains(ext);
-      if (!isMedia) continue;
+      for (final entry in entries) {
+        try {
+          if (entry is! File) continue;
+          final path = entry.path;
+          final dot = path.lastIndexOf('.');
+          if (dot < 0) continue;
+          final ext = path.toLowerCase().substring(dot);
+          final isMedia = ext == '.mp4' ||
+              ext == '.webm' ||
+              ext == '.mov' ||
+              ext == '.mkv' ||
+              _audioExtensions.contains(ext);
+          if (!isMedia) continue;
 
-      final stat = await entry.stat();
-      files.add(DownloadedFile(
-        path: entry.path,
-        name: entry.path.split('/').last,
-        sizeBytes: stat.size,
-        modified: stat.modified,
-        isAudio: _audioExtensions.contains(ext),
-      ));
+          final stat = await entry.stat();
+          files.add(DownloadedFile(
+            path: path,
+            name: path.split('/').last,
+            sizeBytes: stat.size,
+            modified: stat.modified,
+            isAudio: _audioExtensions.contains(ext),
+          ));
+        } catch (_) {
+          // Skip a single unreadable/corrupt entry rather than failing the whole list.
+          continue;
+        }
+      }
+
+      files.sort((a, b) => b.modified.compareTo(a.modified));
+      return files;
+    } catch (e) {
+      throw AppException('ፋይሎችን ማንበብ አልተቻለም (Could not read downloaded files): $e');
     }
-
-    files.sort((a, b) => b.modified.compareTo(a.modified));
-    return files;
   }
 
-  /// Renames a downloaded file in place. Keeps the original extension
-  /// regardless of what's typed, and refuses to overwrite an existing file.
   Future<String> renameFile(String oldPath, String newName) async {
-    final oldFile = File(oldPath);
-    if (!await oldFile.exists()) {
-      throw Exception('ፋይሉ አልተገኘም (File not found)');
-    }
+    try {
+      final oldFile = File(oldPath);
+      if (!await oldFile.exists()) {
+        throw AppException('ፋይሉ አልተገኘም (File not found)');
+      }
 
-    final dir = oldFile.parent.path;
-    final ext = oldPath.substring(oldPath.lastIndexOf('.'));
-    var safeName = newName.trim().replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
-    if (safeName.isEmpty) {
-      throw Exception('ስም ባዶ መሆን የለበትም (Name cannot be empty)');
-    }
-    if (!safeName.toLowerCase().endsWith(ext.toLowerCase())) {
-      safeName = '$safeName$ext';
-    }
+      final dir = oldFile.parent.path;
+      final ext = oldPath.substring(oldPath.lastIndexOf('.'));
+      var safeName = newName.trim().replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+      if (safeName.isEmpty) {
+        throw AppException('ስም ባዶ መሆን የለበትም (Name cannot be empty)');
+      }
+      if (!safeName.toLowerCase().endsWith(ext.toLowerCase())) {
+        safeName = '$safeName$ext';
+      }
 
-    final newPath = '$dir/$safeName';
-    if (newPath == oldPath) return oldPath;
-    if (await File(newPath).exists()) {
-      throw Exception('ይህ ስም ቀድሞውኑ ጥቅም ላይ ውሏል (A file with this name already exists)');
-    }
+      final newPath = '$dir/$safeName';
+      if (newPath == oldPath) return oldPath;
+      if (await File(newPath).exists()) {
+        throw AppException('ይህ ስም ቀድሞውኑ ጥቅም ላይ ውሏል (A file with this name already exists)');
+      }
 
-    final renamed = await oldFile.rename(newPath);
-    return renamed.path;
+      final renamed = await oldFile.rename(newPath);
+      return renamed.path;
+    } on AppException {
+      rethrow;
+    } catch (e) {
+      throw AppException('ስም መቀየር አልተቻለም (Could not rename file): $e');
+    }
   }
 
-  /// Deletes a downloaded file from the app's own storage.
-  /// Note: this does not remove any copy already saved to the system
-  /// gallery via _saveToGallery — those live under the phone's own
-  /// Gallery/Movies management, separate from the app's library list.
   Future<void> deleteFile(String path) async {
-    final file = File(path);
-    if (await file.exists()) {
-      await file.delete();
+    try {
+      final file = File(path);
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (e) {
+      throw AppException('ፋይል ማጥፋት አልተቻለም (Could not delete file): $e');
     }
   }
 
-  /// Copies a video/audio file picked from local device storage into the
-  /// app's own downloads folder, so it shows up in the in-app library.
   Future<String> importLocalFile(String sourcePath) async {
-    final source = File(sourcePath);
-    if (!await source.exists()) {
-      throw Exception('ምንጭ ፋይል አልተገኘም (Source file not found)');
+    try {
+      final granted = await _permissions.ensureStoragePermission();
+      if (!granted) {
+        throw AppException('የፋይል መዳረሻ ፈቃድ ያስፈልጋል (Storage permission is required)');
+      }
+
+      final source = File(sourcePath);
+      if (!await source.exists()) {
+        throw AppException('ምንጭ ፋይል አልተገኘም (Source file not found)');
+      }
+
+      final savePath = await getSavePath();
+      final originalName = sourcePath.split('/').last;
+      var destPath = '$savePath/$originalName';
+
+      if (await File(destPath).exists()) {
+        final dotIndex = originalName.lastIndexOf('.');
+        final base = dotIndex > 0 ? originalName.substring(0, dotIndex) : originalName;
+        final ext = dotIndex > 0 ? originalName.substring(dotIndex) : '';
+        final ts = DateTime.now().millisecondsSinceEpoch;
+        destPath = '$savePath/${base}_$ts$ext';
+      }
+
+      await source.copy(destPath);
+      return destPath;
+    } on AppException {
+      rethrow;
+    } catch (e) {
+      throw AppException('ማስገባት አልተሳካም (Import failed): $e');
     }
-
-    final savePath = await getSavePath();
-    final originalName = sourcePath.split('/').last;
-    var destPath = '$savePath/$originalName';
-
-    if (await File(destPath).exists()) {
-      final dotIndex = originalName.lastIndexOf('.');
-      final base = dotIndex > 0 ? originalName.substring(0, dotIndex) : originalName;
-      final ext = dotIndex > 0 ? originalName.substring(dotIndex) : '';
-      final ts = DateTime.now().millisecondsSinceEpoch;
-      destPath = '$savePath/${base}_$ts$ext';
-    }
-
-    await source.copy(destPath);
-    return destPath;
   }
 
-  /// Pulls the playlist ID out of any URL shape — a pure playlist URL
-  /// (youtube.com/playlist?list=PLxxx), or a watch URL that happens to be
-  /// playing a video from within a playlist (youtube.com/watch?v=xxx&list=PLxxx).
-  /// Passing the raw watch URL straight to playlists.get() was the bug that
-  /// caused "can't load playlist" — that method expects just the ID/playlist URL.
   String? _extractPlaylistId(String url) {
     final match = RegExp(r'[?&]list=([a-zA-Z0-9_-]+)').firstMatch(url);
     return match?.group(1);
   }
 
-  /// Fetches the list of videos in a YouTube playlist (title + duration only,
-  /// no streams resolved yet — that happens per-video when actually downloading).
   Future<List<PlaylistVideoInfo>> getPlaylistVideos(String url) async {
     final listId = _extractPlaylistId(url) ?? url.trim();
 
     if (listId == 'WL' || listId == 'LL') {
-      throw Exception(
+      throw AppException(
         'የግል ዝርዝሮች (Watch Later ወይም Liked videos) በዚህ መንገድ ማውረድ አይቻልም\n'
-        '(Private lists like Watch Later or Liked Videos can\'t be accessed this way — '
-        'they aren\'t public, so no app other than YouTube itself, signed into your '
-        'account, can read them)',
+        '(Private lists like Watch Later or Liked Videos can\'t be accessed this way)',
       );
     }
 
-    try {
-      final playlist = await _yt.playlists.get(listId);
-      final videos = await _yt.playlists.getVideos(playlist.id).toList();
-      if (videos.isEmpty) {
-        throw Exception(
-          'ይህ ፕሌይሊስት ምንም ቪዲዮ አላገኘንም (Got zero videos back for this playlist).\n'
-          'ወይ በእርግጥ ባዶ ነው፣ ወይም ጊዜያዊ ችግር ሊሆን ይችላል — እንደገና ይሞክሩ\n'
-          '(It may genuinely be empty, or this may be a transient issue — try again)',
-        );
-      }
-      return videos
-          .map((v) => PlaylistVideoInfo(id: v.id.value, title: v.title, duration: v.duration))
-          .toList();
-    } catch (e) {
-      if (e.toString().contains('የግል ዝርዝሮች')) rethrow;
-      throw Exception(
-        'የፕሌይሊስት መረጃ ማግኘት አልተቻለም (Could not load playlist).\n'
-        'ፕሌይሊስቱ ይፋዊ (public) መሆኑን ያረጋግጡ።\n'
-        'ዝርዝር ስህተት (details): $e',
-      );
-    }
-  }
-
-  /// Searches YouTube for videos matching a text query — lets the user pick
-  /// something by name instead of needing to already have a link.
-  Future<List<VideoSearchInfo>> searchVideos(String query) async {
-    Object? lastError;
-    // Retry once — a ClientException here is most often a transient network
-    // hiccup (dropped wifi/mobile data mid-request), not a code bug.
-    for (var attempt = 0; attempt < 2; attempt++) {
+    return _withRetry(() async {
       try {
-        final results = await _yt.search.getVideos(query);
-        return results
-            .map((v) => VideoSearchInfo(
-                  id: v.id.value,
-                  title: v.title,
-                  author: v.author,
-                  duration: v.duration,
-                  thumbnailUrl: v.thumbnails.mediumResUrl,
-                ))
+        final playlist = await _yt.playlists.get(listId);
+        final videos = await _yt.playlists.getVideos(playlist.id).toList();
+        if (videos.isEmpty) {
+          throw AppException(
+            'ይህ ፕሌይሊስት ምንም ቪዲዮ አላገኘንም (Got zero videos back for this playlist).\n'
+            'ወይ በእርግጥ ባዶ ነው፣ ወይም ጊዜያዊ ችግር ሊሆን ይችላል',
+          );
+        }
+        return videos
+            .map((v) => PlaylistVideoInfo(id: v.id.value, title: v.title, duration: v.duration))
             .toList();
+      } on AppException {
+        rethrow;
       } catch (e) {
-        lastError = e;
-        if (attempt == 0) await Future.delayed(const Duration(seconds: 1));
+        throw AppException('የፕሌይሊስት መረጃ ማግኘት አልተቻለም (Could not load playlist). ፕሌይሊስቱ ይፋዊ (public) መሆኑን ያረጋግጡ: $e');
       }
-    }
-    throw Exception('ፍለጋ አልተሳካም (Search failed) — የኢንተርኔት ግንኙነትዎን ያረጋግጡ (check your internet connection): $lastError');
+    }, attempts: 2);
   }
 
-  /// Returns a writable directory to stage videos in before they're copied
-  /// into the real, visible gallery.
-  Future<String> getSavePath() async {
-    Directory baseDir;
-    if (Platform.isAndroid) {
-      final dir = await getExternalStorageDirectory();
-      baseDir = dir ?? await getApplicationDocumentsDirectory();
-    } else {
-      baseDir = await getApplicationDocumentsDirectory();
-    }
+  Future<List<VideoSearchInfo>> searchVideos(String query) async {
+    return _withRetry(() async {
+      final results = await _yt.search.getVideos(query);
+      return results
+          .map((v) => VideoSearchInfo(
+                id: v.id.value,
+                title: v.title,
+                author: v.author,
+                duration: v.duration,
+                thumbnailUrl: v.thumbnails.mediumResUrl,
+              ))
+          .toList();
+    });
+  }
 
-    final videosDir = Directory('${baseDir.path}/UtilityAppVideos');
-    if (!await videosDir.exists()) {
-      await videosDir.create(recursive: true);
+  /// Resolves a *streamable* URL for a YouTube video without downloading it
+  /// to disk — used to let the user preview a video before committing to a
+  /// full download.
+  Future<String> getPreviewStreamUrl(String videoIdOrUrl) async {
+    return _withRetry(() async {
+      try {
+        final video = await _yt.videos.get(videoIdOrUrl);
+        final manifest = await _yt.videos.streamsClient.getManifest(video.id);
+        final muxed = manifest.muxed.toList()
+          ..sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
+        if (muxed.isEmpty) {
+          throw AppException('ቅድመ-እይታ አይገኝም (No preview available for this video)');
+        }
+        return muxed.first.url.toString();
+      } on AppException {
+        rethrow;
+      } catch (e) {
+        throw AppException(_friendlyNetworkError(e));
+      }
+    }, attempts: 2);
+  }
+
+  Future<String> getSavePath() async {
+    try {
+      Directory baseDir;
+      if (Platform.isAndroid) {
+        final dir = await getExternalStorageDirectory();
+        baseDir = dir ?? await getApplicationDocumentsDirectory();
+      } else {
+        baseDir = await getApplicationDocumentsDirectory();
+      }
+
+      final videosDir = Directory('${baseDir.path}/UtilityAppVideos');
+      if (!await videosDir.exists()) {
+        await videosDir.create(recursive: true);
+      }
+      return videosDir.path;
+    } catch (e) {
+      throw AppException('ማከማቻ ማቃኘት አልተቻለም (Could not access storage): $e');
     }
-    return videosDir.path;
   }
 
   bool _isYoutubeUrl(String url) {
@@ -261,15 +324,6 @@ class DownloadService {
     return u.contains('youtube.com') || u.contains('youtu.be');
   }
 
-  /// Copies the downloaded file into the phone's real, visible Gallery/Movies
-  /// collection via Android's MediaStore (or iOS Photos), through the `gal`
-  /// package. Without this step, files only exist in the app's private
-  /// sandbox folder (Android/data/<package>/...), which the Gallery app and
-  /// most file managers can't see — that's why downloads were succeeding
-  /// but looking like they were never actually saved anywhere.
-  /// This never throws: the file is already safe on disk at [filePath], so a
-  /// gallery-save hiccup (permission denied, no space, etc.) doesn't fail
-  /// the download itself — the in-app "Open" button still works either way.
   Future<void> _saveToGallery(String filePath) async {
     if (!Platform.isAndroid && !Platform.isIOS) return;
     try {
@@ -280,7 +334,9 @@ class DownloadService {
       if (!hasAccess) return;
       await Gal.putVideo(filePath, album: 'Utility App');
     } catch (_) {
-      // Swallow — the original file at filePath is untouched either way.
+      // The file at filePath is already safe on disk — a gallery-save
+      // hiccup (permission denied, no space, etc.) must never fail the
+      // download itself; the in-app library still has it either way.
     }
   }
 
@@ -290,20 +346,21 @@ class DownloadService {
     required String savePath,
     required ProgressCallback onProgress,
   }) async {
-    if (_isYoutubeUrl(url)) {
-      return _downloadYoutube(
-        url: url,
-        fileName: fileName,
-        savePath: savePath,
-        onProgress: onProgress,
-      );
+    final granted = await _permissions.ensureStoragePermission();
+    if (!granted) {
+      throw AppException('ማውረድ ከመጀመሩ በፊት የማከማቻ ፈቃድ ያስፈልጋል (Storage permission is required before downloading)');
     }
-    return _downloadDirect(
-      url: url,
-      fileName: fileName,
-      savePath: savePath,
-      onProgress: onProgress,
-    );
+
+    try {
+      if (_isYoutubeUrl(url)) {
+        return await _downloadYoutube(url: url, fileName: fileName, savePath: savePath, onProgress: onProgress);
+      }
+      return await _downloadDirect(url: url, fileName: fileName, savePath: savePath, onProgress: onProgress);
+    } on AppException {
+      rethrow;
+    } catch (e) {
+      throw AppException(_friendlyNetworkError(e));
+    }
   }
 
   Future<String> _downloadYoutube({
@@ -312,19 +369,16 @@ class DownloadService {
     required String savePath,
     required ProgressCallback onProgress,
   }) async {
+    File? partialFile;
     try {
       final video = await _yt.videos.get(url);
       final manifest = await _yt.videos.streamsClient.getManifest(video.id);
 
-      // Muxed streams contain both video and audio in one file, so no
-      // merging step is needed. Pick the highest-bitrate muxed option.
       final muxedStreams = manifest.muxed.toList()
         ..sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
 
       if (muxedStreams.isEmpty) {
-        throw Exception(
-          'ለዚህ ቪዲዮ የተዋሃደ ዥረት አልተገኘም (No combined video+audio stream is available for this video)',
-        );
+        throw AppException('ለዚህ ቪዲዮ የተዋሃደ ዥረት አልተገኘም (No combined video+audio stream is available for this video)');
       }
 
       final streamInfo = muxedStreams.first;
@@ -333,6 +387,7 @@ class DownloadService {
       final safeName = fileName.toLowerCase().endsWith('.mp4') ? fileName : '$fileName.mp4';
       final filePath = '$savePath/$safeName';
       final file = File(filePath);
+      partialFile = file;
       final output = file.openWrite();
 
       final total = streamInfo.size.totalBytes;
@@ -352,7 +407,14 @@ class DownloadService {
       await _saveToGallery(filePath);
       return filePath;
     } catch (e) {
-      throw Exception('YouTube ማውረድ አልተሳካም: $e');
+      // Recovery: don't leave a half-written, unplayable file behind on failure.
+      try {
+        if (partialFile != null && await partialFile.exists()) {
+          await partialFile.delete();
+        }
+      } catch (_) {}
+      if (e is AppException) rethrow;
+      throw AppException('YouTube ማውረድ አልተሳካም (YouTube download failed): $e');
     }
   }
 
@@ -363,19 +425,18 @@ class DownloadService {
     required ProgressCallback onProgress,
   }) async {
     final client = http.Client();
+    File? partialFile;
     try {
       final request = http.Request('GET', Uri.parse(url));
-      final response = await client.send(request);
+      final response = await client.send(request).timeout(const Duration(seconds: 30));
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw Exception('ማውረድ አልተሳካም (Download failed: HTTP ${response.statusCode})');
+        throw AppException('ማውረድ አልተሳካም (Download failed: HTTP ${response.statusCode})');
       }
 
       final contentType = response.headers['content-type'] ?? '';
       if (contentType.contains('text/html')) {
-        throw Exception(
-          'ይህ አድራሻ ቀጥታ የቪዲዮ ፋይል አይደለም (This link points to a webpage, not a direct video file)',
-        );
+        throw AppException('ይህ አድራሻ ቀጥታ የቪዲዮ ፋይል አይደለም (This link points to a webpage, not a direct video file)');
       }
 
       final total = response.contentLength ?? 0;
@@ -383,6 +444,7 @@ class DownloadService {
 
       final filePath = '$savePath/$fileName';
       final file = File(filePath);
+      partialFile = file;
       final sink = file.openWrite();
 
       try {
@@ -398,12 +460,58 @@ class DownloadService {
 
       await _saveToGallery(filePath);
       return filePath;
+    } catch (e) {
+      try {
+        if (partialFile != null && await partialFile.exists()) {
+          await partialFile.delete();
+        }
+      } catch (_) {}
+      if (e is AppException) rethrow;
+      throw AppException(_friendlyNetworkError(e));
     } finally {
       client.close();
     }
   }
 
+  /// Reports the size of *temporary/cache* storage only — never the user's
+  /// saved downloads folder, which is managed separately via [deleteFile].
+  Future<int> getCacheSizeBytes() async {
+    try {
+      final dir = await getTemporaryDirectory();
+      final cacheDir = Directory('${dir.path}/utility_app_cache');
+      if (!await cacheDir.exists()) return 0;
+      var size = 0;
+      await for (final entry in cacheDir.list(recursive: true)) {
+        if (entry is File) {
+          try {
+            size += await entry.length();
+          } catch (_) {}
+        }
+      }
+      return size;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// Clears temporary cache data. Deliberately does NOT touch the user's
+  /// saved downloads folder (see [getSavePath]) — clearing cache should
+  /// never delete something the user chose to keep.
+  Future<void> clearCache() async {
+    try {
+      final dir = await getTemporaryDirectory();
+      final cacheDir = Directory('${dir.path}/utility_app_cache');
+      if (await cacheDir.exists()) {
+        await cacheDir.delete(recursive: true);
+      }
+    } catch (e) {
+      throw AppException('መሸጎጫውን ማጽዳት አልተቻለም (Could not clear cache): $e');
+    }
+  }
+
   void dispose() {
-    _yt.close();
+    try {
+      _yt.close();
+    } catch (_) {}
   }
 }

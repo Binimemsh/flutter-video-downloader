@@ -3,18 +3,24 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:video_player/video_player.dart';
 import 'package:chewie/chewie.dart';
-import 'package:screen_brightness/screen_brightness.dart';
+import 'package:just_audio/just_audio.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import '../services/download_service.dart';
 
+/// Plays a downloaded file, or steps through a playlist of them.
+///
+/// Video playback keeps the screen awake (via wakelock_plus) so it doesn't
+/// lock mid-watch. Audio files — and video files switched into "listen as
+/// audio" mode — play through just_audio/audio_service instead, which keeps
+/// a background media session alive so playback continues after the screen
+/// locks (video_player alone is paused by the OS the moment the app is
+/// backgrounded).
 class MediaPlayerScreen extends StatefulWidget {
   final List<DownloadedFile> playlist;
   final int initialIndex;
 
   const MediaPlayerScreen({super.key, required this.playlist, this.initialIndex = 0});
 
-  /// Convenience constructor for playing one file with no playlist context
-  /// (e.g. right after a single download finishes).
   MediaPlayerScreen.single({super.key, required DownloadedFile file})
       : playlist = [file],
         initialIndex = 0;
@@ -26,193 +32,152 @@ class MediaPlayerScreen extends StatefulWidget {
 class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
   final _downloadService = DownloadService();
 
-  late int _currentIndex;
+  late int _index;
   VideoPlayerController? _videoController;
   ChewieController? _chewieController;
+  AudioPlayer? _audioPlayer;
+
+  bool _audioModeForVideo = false;
   bool _loading = true;
   String? _error;
-  bool _audioOnlyMode = false;
 
-  Duration _position = Duration.zero;
-  Duration _duration = Duration.zero;
-  bool _isPlaying = false;
-  double _playbackSpeed = 1.0;
-
-  double _brightness = 0.5;
-  bool _showBrightnessSlider = false;
-
-  DownloadedFile get _currentFile => widget.playlist[_currentIndex];
-  bool get _hasPrevious => _currentIndex > 0;
-  bool get _hasNext => _currentIndex < widget.playlist.length - 1;
+  DownloadedFile get _current => widget.playlist[_index];
 
   @override
   void initState() {
     super.initState();
-    _currentIndex = widget.initialIndex;
-    _initBrightness();
-    _loadCurrent();
+    _index = widget.initialIndex.clamp(0, widget.playlist.length - 1);
+    _openCurrent();
   }
 
-  Future<void> _initBrightness() async {
-    try {
-      final b = await ScreenBrightness().current;
-      if (mounted) setState(() => _brightness = b);
-    } catch (_) {
-      // Not all devices/emulators support reading brightness — harmless.
-    }
-  }
-
-  Future<void> _loadCurrent() async {
+  Future<void> _openCurrent() async {
     setState(() {
       _loading = true;
       _error = null;
     });
-
     await _disposeControllers();
 
     try {
-      final controller = VideoPlayerController.file(File(_currentFile.path));
-      await controller.initialize();
+      if (_current.isAudio) {
+        await _openAsAudio(_current.path);
+      } else {
+        await _openAsVideo(_current.path);
+      }
       if (!mounted) return;
-
-      controller.addListener(_onControllerUpdate);
-      await controller.setPlaybackSpeed(_playbackSpeed);
-
-      _videoController = controller;
-      _duration = controller.value.duration;
-
-      _chewieController = ChewieController(
-        videoPlayerController: controller,
-        autoPlay: true,
-        looping: false,
-        allowFullScreen: true,
-        allowMuting: true,
-        // Keep the screen on while watching video — without this, the OS's
-        // normal screen-timeout kicks in mid-playback and can stop/detach
-        // the video surface, which looked like "the video turns off".
-        allowedScreenSleep: false,
-        playbackSpeeds: const [0.5, 0.75, 1.0, 1.25, 1.5, 2.0],
-        materialProgressColors: ChewieProgressColors(
-          playedColor: Colors.red.shade600,
-          handleColor: Colors.red.shade600,
-          bufferedColor: Colors.red.shade100,
-          backgroundColor: Colors.grey.shade300,
-        ),
-      );
-
-      setState(() {
-        _audioOnlyMode = _currentFile.isAudio;
-        _loading = false;
-      });
-      _updateWakelock();
+      setState(() => _loading = false);
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'ፋይሉን ማጫወት አልተቻለም (Could not play this file): $e';
+        _error = 'ማጫወት አልተቻለም (Could not play this file): ${e.toString().replaceAll('Exception: ', '')}';
       });
     }
   }
 
-  void _onControllerUpdate() {
-    final controller = _videoController;
-    if (controller == null || !mounted) return;
-    setState(() {
-      _position = controller.value.position;
-      _duration = controller.value.duration;
-      _isPlaying = controller.value.isPlaying;
-    });
+  Future<void> _openAsVideo(String path) async {
+    final file = File(path);
+    if (!await file.exists()) {
+      throw Exception('ፋይሉ አልተገኘም (File not found)');
+    }
+    final controller = VideoPlayerController.file(file);
+    await controller.initialize();
+    if (!mounted) {
+      controller.dispose();
+      return;
+    }
+    // Keep the screen on for as long as an actual video is on-screen and playing.
+    await WakelockPlus.enable();
+    _videoController = controller;
+    _chewieController = ChewieController(
+      videoPlayerController: controller,
+      autoPlay: true,
+      looping: false,
+      errorBuilder: (context, msg) => Center(child: Text(msg, style: const TextStyle(color: Colors.white))),
+    );
+    setState(() {});
+  }
+
+  Future<void> _openAsAudio(String path) async {
+    // No wakelock needed for audio-only playback — audio_service's
+    // foreground media session is what keeps this alive in the background,
+    // not a screen-on lock (which would defeat the point of listening
+    // with the screen off).
+    await WakelockPlus.disable();
+    final player = AudioPlayer();
+    await player.setFilePath(path);
+    await player.play();
+    _audioPlayer = player;
+    setState(() {});
+  }
+
+  /// Switches a currently-playing video to audio-only playback, so it keeps
+  /// going even after the screen locks.
+  Future<void> _switchToAudioMode() async {
+    final position = _videoController?.value.position ?? Duration.zero;
+    _chewieController?.dispose();
+    await _videoController?.dispose();
+    _videoController = null;
+    _chewieController = null;
+
+    try {
+      await _openAsAudio(_current.path);
+      await _audioPlayer?.seek(position);
+      if (!mounted) return;
+      setState(() => _audioModeForVideo = true);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = 'ወደ ኦዲዮ መቀየር አልተቻለም (Could not switch to audio): $e');
+    }
+  }
+
+  Future<void> _switchBackToVideoMode() async {
+    final position = _audioPlayer?.position ?? Duration.zero;
+    await _audioPlayer?.dispose();
+    _audioPlayer = null;
+
+    try {
+      await _openAsVideo(_current.path);
+      await _videoController?.seekTo(position);
+      if (!mounted) return;
+      setState(() => _audioModeForVideo = false);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = 'ወደ ቪዲዮ መመለስ አልተቻለም (Could not switch back to video): $e');
+    }
   }
 
   Future<void> _disposeControllers() async {
-    _videoController?.removeListener(_onControllerUpdate);
-    _chewieController?.dispose();
-    await _videoController?.dispose();
-    _chewieController = null;
-    _videoController = null;
-  }
-
-  void _playNext() {
-    if (!_hasNext) return;
-    setState(() => _currentIndex++);
-    _loadCurrent();
-  }
-
-  void _playPrevious() {
-    if (!_hasPrevious) return;
-    setState(() => _currentIndex--);
-    _loadCurrent();
-  }
-
-  void _togglePlayPause() {
-    final controller = _videoController;
-    if (controller == null) return;
-    if (controller.value.isPlaying) {
-      controller.pause();
-    } else {
-      controller.play();
-    }
-  }
-
-  Future<void> _setSpeed(double speed) async {
-    await _videoController?.setPlaybackSpeed(speed);
-    if (mounted) setState(() => _playbackSpeed = speed);
-  }
-
-  Future<void> _setBrightness(double value) async {
-    setState(() => _brightness = value);
     try {
-      await ScreenBrightness().setScreenBrightness(value);
+      await WakelockPlus.disable();
     } catch (_) {}
+    _chewieController?.dispose();
+    _chewieController = null;
+    try {
+      await _videoController?.dispose();
+    } catch (_) {}
+    _videoController = null;
+    try {
+      await _audioPlayer?.dispose();
+    } catch (_) {}
+    _audioPlayer = null;
   }
 
-  Future<void> _rename() async {
-    final controller = TextEditingController(text: _currentFile.name);
-    final newName = await showDialog<String>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text('ስም ቀይር (Rename)', style: GoogleFonts.notoSansEthiopic()),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(border: OutlineInputBorder()),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('ተወው (Cancel)'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, controller.text.trim()),
-            child: const Text('አስቀምጥ (Save)'),
-          ),
-        ],
-      ),
-    );
+  Future<void> _next() async {
+    if (_index >= widget.playlist.length - 1) return;
+    setState(() {
+      _index++;
+      _audioModeForVideo = false;
+    });
+    await _openCurrent();
+  }
 
-    if (newName == null || newName.isEmpty || !mounted) return;
-
-    try {
-      final newPath = await _downloadService.renameFile(_currentFile.path, newName);
-      if (!mounted) return;
-      setState(() {
-        widget.playlist[_currentIndex] = DownloadedFile(
-          path: newPath,
-          name: newPath.split('/').last,
-          sizeBytes: _currentFile.sizeBytes,
-          modified: _currentFile.modified,
-          isAudio: _currentFile.isAudio,
-        );
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('ስም ተቀይሯል (Renamed)'), backgroundColor: Colors.green),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.toString().replaceAll('Exception: ', '')), backgroundColor: Colors.red),
-      );
-    }
+  Future<void> _previous() async {
+    if (_index <= 0) return;
+    setState(() {
+      _index--;
+      _audioModeForVideo = false;
+    });
+    await _openCurrent();
   }
 
   Future<void> _delete() async {
@@ -220,12 +185,9 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: Text('ማጥፋት? (Delete?)', style: GoogleFonts.notoSansEthiopic()),
-        content: Text('${_currentFile.name}\n\nይህ እርምጃ መመለስ አይቻልም (This cannot be undone)'),
+        content: Text(_current.name),
         actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('ተወው (Cancel)'),
-          ),
+          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('ተወው (Cancel)')),
           FilledButton(
             style: FilledButton.styleFrom(backgroundColor: Colors.red),
             onPressed: () => Navigator.pop(dialogContext, true),
@@ -234,13 +196,13 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
         ],
       ),
     );
-
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true) return;
 
     try {
-      await _downloadService.deleteFile(_currentFile.path);
+      await _downloadService.deleteFile(_current.path);
       if (!mounted) return;
-      Navigator.pop(context, true); // tell the library screen to refresh
+      // Tells the caller (library screen) to refresh its list.
+      Navigator.pop(context, true);
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -249,296 +211,142 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
     }
   }
 
-  /// Video: keep the screen on so playback doesn't get interrupted by the
-  /// OS timing out the display. Audio: explicitly release the wakelock so
-  /// the screen is free to sleep normally (saving battery) while playback
-  /// continues underneath — video_player doesn't stop just because the
-  /// screen went dark, only if something forces the screen to stay pinned
-  /// in a state that conflicts with normal sleep.
-  void _updateWakelock() {
-    if (_audioOnlyMode) {
-      WakelockPlus.disable();
-    } else {
-      WakelockPlus.enable();
-    }
-  }
-
-  String _formatDuration(Duration d) {
-    final h = d.inHours;
-    final m = d.inMinutes % 60;
-    final s = d.inSeconds % 60;
-    if (h > 0) return '$h:${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
-    return '$m:${s.toString().padLeft(2, '0')}';
+  @override
+  void dispose() {
+    _disposeControllers();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final isAudioNow = _current.isAudio || _audioModeForVideo;
+
     return Scaffold(
-      backgroundColor: _audioOnlyMode ? Colors.grey.shade50 : Colors.black,
+      backgroundColor: Colors.black,
       appBar: AppBar(
-        backgroundColor: _audioOnlyMode ? Colors.red.shade600 : Colors.black,
-        foregroundColor: Colors.white,
+        backgroundColor: Colors.grey.shade900,
         title: Text(
-          _currentFile.name,
+          _current.name,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: GoogleFonts.notoSansEthiopic(fontSize: 15),
+          style: GoogleFonts.notoSansEthiopic(color: Colors.white, fontSize: 15),
         ),
-        actions: _loading || _error != null
-            ? null
-            : [
-                IconButton(
-                  icon: Icon(_audioOnlyMode ? Icons.videocam_rounded : Icons.headphones_rounded),
-                  tooltip: _audioOnlyMode ? 'ቪዲዮ አሳይ (Show video)' : 'እንደ ኦዲዮ አዳምጥ (Listen as audio)',
-                  onPressed: _currentFile.isAudio
-                      ? null
-                      : () => setState(() {
-                            _audioOnlyMode = !_audioOnlyMode;
-                            _updateWakelock();
-                          }),
-                ),
-                IconButton(
-                  icon: const Icon(Icons.brightness_6_rounded),
-                  tooltip: 'ብርሃን (Brightness)',
-                  onPressed: () => setState(() => _showBrightnessSlider = !_showBrightnessSlider),
-                ),
-                PopupMenuButton<double>(
-                  icon: const Icon(Icons.speed_rounded),
-                  tooltip: 'ፍጥነት (Speed)',
-                  onSelected: _setSpeed,
-                  itemBuilder: (context) => [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
-                      .map((s) => PopupMenuItem(
-                            value: s,
-                            child: Text('${s}x${s == _playbackSpeed ? '  ✓' : ''}'),
-                          ))
-                      .toList(),
-                ),
-                PopupMenuButton<String>(
-                  icon: const Icon(Icons.more_vert),
-                  onSelected: (value) {
-                    if (value == 'rename') _rename();
-                    if (value == 'delete') _delete();
-                  },
-                  itemBuilder: (context) => [
-                    const PopupMenuItem(
-                      value: 'rename',
-                      child: Row(children: [
-                        Icon(Icons.edit, size: 18),
-                        SizedBox(width: 8),
-                        Text('ስም ቀይር (Rename)'),
-                      ]),
-                    ),
-                    const PopupMenuItem(
-                      value: 'delete',
-                      child: Row(children: [
-                        Icon(Icons.delete, size: 18, color: Colors.red),
-                        SizedBox(width: 8),
-                        Text('አጥፋ (Delete)'),
-                      ]),
-                    ),
-                  ],
-                ),
-              ],
+        actions: [
+          IconButton(icon: const Icon(Icons.delete, color: Colors.white), onPressed: _delete),
+        ],
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _error != null
-              ? _buildError()
-              : Stack(
-                  children: [
-                    Center(
-                      child: _audioOnlyMode
-                          ? _buildAudioPlayer()
-                          : AspectRatio(
-                              aspectRatio: _videoController!.value.aspectRatio,
-                              child: Chewie(controller: _chewieController!),
+      body: SafeArea(
+        child: Center(
+          child: _loading
+              ? const CircularProgressIndicator(color: Colors.white)
+              : _error != null
+                  ? Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.error_outline, color: Colors.red.shade300, size: 48),
+                          const SizedBox(height: 12),
+                          Text(_error!, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white)),
+                          const SizedBox(height: 16),
+                          ElevatedButton.icon(
+                            onPressed: _openCurrent,
+                            icon: const Icon(Icons.refresh),
+                            label: Text('እንደገና ሞክር (Retry)', style: GoogleFonts.notoSansEthiopic()),
+                          ),
+                        ],
+                      ),
+                    )
+                  : Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (isAudioNow)
+                          _buildAudioUi()
+                        else
+                          AspectRatio(
+                            aspectRatio:
+                                _videoController!.value.aspectRatio == 0 ? 16 / 9 : _videoController!.value.aspectRatio,
+                            child: Chewie(controller: _chewieController!),
+                          ),
+                        const SizedBox(height: 16),
+                        if (!_current.isAudio)
+                          TextButton.icon(
+                            onPressed: _audioModeForVideo ? _switchBackToVideoMode : _switchToAudioMode,
+                            icon: Icon(_audioModeForVideo ? Icons.videocam : Icons.headphones, color: Colors.white),
+                            label: Text(
+                              _audioModeForVideo
+                                  ? 'ወደ ቪዲዮ ተመለስ (Back to video)'
+                                  : 'ወደ ኦዲዮ ቀይር (Listen as audio — keeps playing when locked)',
+                              style: GoogleFonts.notoSansEthiopic(color: Colors.white, fontSize: 13),
+                              textAlign: TextAlign.center,
                             ),
+                          ),
+                        const SizedBox(height: 8),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            IconButton(
+                              icon: const Icon(Icons.skip_previous, color: Colors.white, size: 32),
+                              onPressed: _index > 0 ? _previous : null,
+                            ),
+                            const SizedBox(width: 24),
+                            IconButton(
+                              icon: const Icon(Icons.skip_next, color: Colors.white, size: 32),
+                              onPressed: _index < widget.playlist.length - 1 ? _next : null,
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
-                    if (_showBrightnessSlider) _buildBrightnessOverlay(),
-                    if (widget.playlist.length > 1 && !_audioOnlyMode) _buildVideoNavArrows(),
-                  ],
-                ),
-    );
-  }
-
-  Widget _buildVideoNavArrows() {
-    return Positioned(
-      top: 8,
-      left: 8,
-      right: 8,
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          _hasPrevious ? _roundIconButton(Icons.skip_previous_rounded, _playPrevious) : const SizedBox(width: 40),
-          _hasNext ? _roundIconButton(Icons.skip_next_rounded, _playNext) : const SizedBox(width: 40),
-        ],
-      ),
-    );
-  }
-
-  Widget _roundIconButton(IconData icon, VoidCallback onTap) {
-    return CircleAvatar(
-      radius: 20,
-      backgroundColor: Colors.black45,
-      child: IconButton(icon: Icon(icon, color: Colors.white, size: 20), onPressed: onTap),
-    );
-  }
-
-  Widget _buildError() {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.error_outline, color: Colors.red.shade400, size: 48),
-            const SizedBox(height: 12),
-            Text(_error!, textAlign: TextAlign.center, style: TextStyle(color: Colors.red.shade700)),
-          ],
         ),
       ),
     );
   }
 
-  Widget _buildBrightnessOverlay() {
-    return Positioned(
-      right: 16,
-      top: 16,
-      bottom: 16,
-      child: Container(
-        width: 48,
-        padding: const EdgeInsets.symmetric(vertical: 12),
-        decoration: BoxDecoration(
-          color: Colors.black54,
-          borderRadius: BorderRadius.circular(24),
+  Widget _buildAudioUi() {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(Icons.music_note_rounded, color: Colors.orange.shade300, size: 96),
+        const SizedBox(height: 16),
+        Text(
+          _current.name,
+          style: GoogleFonts.notoSansEthiopic(color: Colors.white, fontSize: 16),
+          textAlign: TextAlign.center,
         ),
-        child: Column(
-          children: [
-            const Icon(Icons.brightness_high, color: Colors.white, size: 18),
-            Expanded(
-              child: RotatedBox(
-                quarterTurns: 3,
-                child: SliderTheme(
-                  data: SliderTheme.of(context).copyWith(trackHeight: 3),
-                  child: Slider(
-                    value: _brightness.clamp(0.0, 1.0),
-                    activeColor: Colors.white,
-                    inactiveColor: Colors.white24,
-                    onChanged: _setBrightness,
+        const SizedBox(height: 16),
+        if (_audioPlayer != null)
+          StreamBuilder<Duration>(
+            stream: _audioPlayer!.positionStream,
+            builder: (context, snapshot) {
+              final position = snapshot.data ?? Duration.zero;
+              final total = _audioPlayer!.duration ?? Duration.zero;
+              final maxMs = total.inMilliseconds > 0 ? total.inMilliseconds.toDouble() : 1.0;
+              return Column(
+                children: [
+                  Slider(
+                    value: position.inMilliseconds.toDouble().clamp(0, maxMs),
+                    max: maxMs,
+                    onChanged: (v) => _audioPlayer!.seek(Duration(milliseconds: v.round())),
+                    activeColor: Colors.orange,
                   ),
-                ),
-              ),
-            ),
-            const Icon(Icons.brightness_low, color: Colors.white, size: 18),
-          ],
-        ),
-      ),
+                  StreamBuilder<PlayerState>(
+                    stream: _audioPlayer!.playerStateStream,
+                    builder: (context, playState) {
+                      final playing = playState.data?.playing ?? false;
+                      return IconButton(
+                        iconSize: 56,
+                        color: Colors.white,
+                        icon: Icon(playing ? Icons.pause_circle_filled : Icons.play_circle_filled),
+                        onPressed: () => playing ? _audioPlayer!.pause() : _audioPlayer!.play(),
+                      );
+                    },
+                  ),
+                ],
+              );
+            },
+          ),
+      ],
     );
-  }
-
-  Widget _buildAudioPlayer() {
-    final progress = _duration.inMilliseconds == 0 ? 0.0 : _position.inMilliseconds / _duration.inMilliseconds;
-
-    return Padding(
-      padding: const EdgeInsets.all(24),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Container(
-            width: 220,
-            height: 220,
-            decoration: BoxDecoration(
-              gradient: LinearGradient(colors: [Colors.red.shade300, Colors.deepOrange.shade600]),
-              shape: BoxShape.circle,
-              boxShadow: [
-                BoxShadow(color: Colors.red.withOpacity(0.3), blurRadius: 30, offset: const Offset(0, 10)),
-              ],
-            ),
-            child: const Icon(Icons.music_note_rounded, color: Colors.white, size: 90),
-          ),
-          const SizedBox(height: 40),
-          Text(
-            _currentFile.name,
-            textAlign: TextAlign.center,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: GoogleFonts.notoSansEthiopic(fontSize: 16, fontWeight: FontWeight.w600),
-          ),
-          const SizedBox(height: 24),
-          SliderTheme(
-            data: SliderTheme.of(context).copyWith(
-              trackHeight: 4,
-              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
-            ),
-            child: Slider(
-              value: progress.clamp(0.0, 1.0),
-              activeColor: Colors.red.shade600,
-              inactiveColor: Colors.grey.shade300,
-              onChanged: (value) {
-                final target = Duration(milliseconds: (value * _duration.inMilliseconds).round());
-                _videoController?.seekTo(target);
-              },
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(_formatDuration(_position), style: TextStyle(color: Colors.grey.shade600, fontSize: 12)),
-                Text(_formatDuration(_duration), style: TextStyle(color: Colors.grey.shade600, fontSize: 12)),
-              ],
-            ),
-          ),
-          const SizedBox(height: 24),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              if (_hasPrevious)
-                IconButton(iconSize: 32, icon: const Icon(Icons.skip_previous_rounded), onPressed: _playPrevious),
-              IconButton(
-                iconSize: 36,
-                icon: const Icon(Icons.replay_10_rounded),
-                onPressed: () {
-                  final target = _position - const Duration(seconds: 10);
-                  _videoController?.seekTo(target < Duration.zero ? Duration.zero : target);
-                },
-              ),
-              const SizedBox(width: 8),
-              Container(
-                decoration: BoxDecoration(color: Colors.red.shade600, shape: BoxShape.circle),
-                child: IconButton(
-                  iconSize: 44,
-                  color: Colors.white,
-                  icon: Icon(_isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded),
-                  onPressed: _togglePlayPause,
-                ),
-              ),
-              const SizedBox(width: 8),
-              IconButton(
-                iconSize: 36,
-                icon: const Icon(Icons.forward_10_rounded),
-                onPressed: () {
-                  final target = _position + const Duration(seconds: 10);
-                  _videoController?.seekTo(target > _duration ? _duration : target);
-                },
-              ),
-              if (_hasNext)
-                IconButton(iconSize: 32, icon: const Icon(Icons.skip_next_rounded), onPressed: _playNext),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  @override
-  void dispose() {
-    WakelockPlus.disable();
-    ScreenBrightness().resetScreenBrightness().catchError((_) {});
-    _videoController?.removeListener(_onControllerUpdate);
-    _chewieController?.dispose();
-    _videoController?.dispose();
-    super.dispose();
   }
 }

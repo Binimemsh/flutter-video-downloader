@@ -5,7 +5,6 @@
 list(APPEND FLUTTER_PLUGIN_LIST
   gal
   permission_handler_windows
-  screen_brightness_windows
   url_launcher_windows
 )
 

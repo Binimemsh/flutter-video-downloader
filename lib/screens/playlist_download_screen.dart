@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../services/download_service.dart';
+import '../utils/app_snackbar.dart';
 import 'media_player_screen.dart';
 
 enum _ItemStatus { pending, downloading, done, error }
@@ -20,6 +21,7 @@ class _PlaylistDownloadScreenState extends State<PlaylistDownloadScreen> {
   final Map<String, _ItemStatus> _status = {};
   final Map<String, double> _itemProgress = {};
   final Map<String, String> _savedPaths = {};
+  final Map<String, String> _itemErrors = {};
   bool _loading = true;
   bool _downloadingAll = false;
   int _doneCount = 0;
@@ -32,6 +34,10 @@ class _PlaylistDownloadScreenState extends State<PlaylistDownloadScreen> {
   }
 
   Future<void> _loadPlaylist() async {
+    setState(() {
+      _loading = true;
+      _loadError = null;
+    });
     try {
       final videos = await _downloadService.getPlaylistVideos(widget.playlistUrl);
       if (!mounted) return;
@@ -59,6 +65,54 @@ class _PlaylistDownloadScreenState extends State<PlaylistDownloadScreen> {
     });
   }
 
+  Future<void> _downloadOne(PlaylistVideoInfo video, String savePath) async {
+    setState(() {
+      _status[video.id] = _ItemStatus.downloading;
+      _itemErrors.remove(video.id);
+    });
+
+    try {
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final safeTitle = video.title.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+      final truncated = safeTitle.length > 60 ? safeTitle.substring(0, 60) : safeTitle;
+      final fileName = '${truncated}_$ts.mp4';
+
+      final path = await _downloadService.download(
+        url: 'https://www.youtube.com/watch?v=${video.id}',
+        fileName: fileName,
+        savePath: savePath,
+        onProgress: (p) {
+          if (mounted) setState(() => _itemProgress[video.id] = p);
+        },
+      );
+
+      if (!mounted) return;
+      setState(() {
+        _status[video.id] = _ItemStatus.done;
+        _savedPaths[video.id] = path;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _status[video.id] = _ItemStatus.error;
+        _itemErrors[video.id] = e.toString().replaceAll('Exception: ', '');
+      });
+    }
+  }
+
+  Future<void> _retryOne(PlaylistVideoInfo video) async {
+    try {
+      final savePath = await _downloadService.getSavePath();
+      await _downloadOne(video, savePath);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _status[video.id] = _ItemStatus.error;
+        _itemErrors[video.id] = e.toString().replaceAll('Exception: ', '');
+      });
+    }
+  }
+
   Future<void> _downloadSelected() async {
     final toDownload = _videos.where((v) => _selected.contains(v.id)).toList();
     if (toDownload.isEmpty) return;
@@ -68,40 +122,21 @@ class _PlaylistDownloadScreenState extends State<PlaylistDownloadScreen> {
       _doneCount = 0;
     });
 
-    final savePath = await _downloadService.getSavePath();
+    String savePath;
+    try {
+      savePath = await _downloadService.getSavePath();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _downloadingAll = false);
+      AppSnackBar.showError(context, e.toString().replaceAll('Exception: ', ''));
+      return;
+    }
 
     for (final video in toDownload) {
       if (!mounted) return;
-      setState(() => _status[video.id] = _ItemStatus.downloading);
-
-      try {
-        final ts = DateTime.now().millisecondsSinceEpoch;
-        final safeTitle = video.title.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
-        final truncated = safeTitle.length > 60 ? safeTitle.substring(0, 60) : safeTitle;
-        final fileName = '${truncated}_$ts.mp4';
-
-        final path = await _downloadService.download(
-          url: 'https://www.youtube.com/watch?v=${video.id}',
-          fileName: fileName,
-          savePath: savePath,
-          onProgress: (p) {
-            if (mounted) setState(() => _itemProgress[video.id] = p);
-          },
-        );
-
-        if (!mounted) return;
-        setState(() {
-          _status[video.id] = _ItemStatus.done;
-          _savedPaths[video.id] = path;
-          _doneCount++;
-        });
-      } catch (e) {
-        if (!mounted) return;
-        setState(() {
-          _status[video.id] = _ItemStatus.error;
-          _doneCount++;
-        });
-      }
+      await _downloadOne(video, savePath);
+      if (!mounted) return;
+      setState(() => _doneCount++);
     }
 
     if (!mounted) return;
@@ -141,7 +176,11 @@ class _PlaylistDownloadScreenState extends State<PlaylistDownloadScreen> {
           },
         );
       case _ItemStatus.error:
-        return const Icon(Icons.error, color: Colors.red);
+        return IconButton(
+          icon: const Icon(Icons.refresh, color: Colors.red),
+          tooltip: 'እንደገና ሞክር (Retry)',
+          onPressed: _downloadingAll ? null : () => _retryOne(video),
+        );
       case _ItemStatus.downloading:
         return const SizedBox(
           width: 20,
@@ -184,6 +223,12 @@ class _PlaylistDownloadScreenState extends State<PlaylistDownloadScreen> {
                         Icon(Icons.error_outline, color: Colors.red.shade400, size: 48),
                         const SizedBox(height: 12),
                         Text(_loadError!, textAlign: TextAlign.center, style: TextStyle(color: Colors.red.shade700)),
+                        const SizedBox(height: 12),
+                        TextButton.icon(
+                          onPressed: _loadPlaylist,
+                          icon: const Icon(Icons.refresh),
+                          label: Text('እንደገና ሞክር (Retry)', style: GoogleFonts.notoSansEthiopic()),
+                        ),
                       ],
                     ),
                   ),
@@ -220,6 +265,7 @@ class _PlaylistDownloadScreenState extends State<PlaylistDownloadScreen> {
                           final video = _videos[index];
                           final status = _status[video.id] ?? _ItemStatus.pending;
                           final progress = _itemProgress[video.id] ?? 0.0;
+                          final error = _itemErrors[video.id];
 
                           return Card(
                             margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
@@ -247,7 +293,9 @@ class _PlaylistDownloadScreenState extends State<PlaylistDownloadScreen> {
                                         child: LinearProgressIndicator(value: progress == 0 ? null : progress),
                                       ),
                                     )
-                                  : Text(_formatDuration(video.duration), style: const TextStyle(fontSize: 12)),
+                                  : (status == _ItemStatus.error && error != null)
+                                      ? Text(error, style: TextStyle(fontSize: 11, color: Colors.red.shade700), maxLines: 2, overflow: TextOverflow.ellipsis)
+                                      : Text(_formatDuration(video.duration), style: const TextStyle(fontSize: 12)),
                               trailing: _buildTrailing(context, video, status),
                             ),
                           );

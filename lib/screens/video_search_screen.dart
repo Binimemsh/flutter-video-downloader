@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../services/download_service.dart';
+import 'video_preview_screen.dart';
 
 class VideoSearchScreen extends StatefulWidget {
   const VideoSearchScreen({super.key});
@@ -53,6 +54,49 @@ class _VideoSearchScreenState extends State<VideoSearchScreen> {
     return '$m:${s.toString().padLeft(2, '0')}';
   }
 
+  /// Before committing to a download, let the user choose to preview the
+  /// video first or go straight to picking it for download.
+  Future<void> _onVideoTapped(VideoSearchInfo video) async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.play_circle_outline),
+              title: Text('መጀመሪያ ይመልከቱ (Preview first)', style: GoogleFonts.notoSansEthiopic()),
+              onTap: () => Navigator.pop(sheetContext, 'preview'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.download),
+              title: Text('ይህን ምረጥ (Select for download)', style: GoogleFonts.notoSansEthiopic()),
+              onTap: () => Navigator.pop(sheetContext, 'select'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (!mounted || choice == null) return;
+
+    if (choice == 'select') {
+      Navigator.pop(context, 'https://www.youtube.com/watch?v=${video.id}');
+      return;
+    }
+
+    if (choice == 'preview') {
+      final wantsDownload = await Navigator.push<bool>(
+        context,
+        MaterialPageRoute(builder: (_) => VideoPreviewScreen(videoId: video.id, title: video.title)),
+      );
+      if (!mounted) return;
+      if (wantsDownload == true) {
+        Navigator.pop(context, 'https://www.youtube.com/watch?v=${video.id}');
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -93,6 +137,12 @@ class _VideoSearchScreenState extends State<VideoSearchScreen> {
                           Icon(Icons.error_outline, color: Colors.red.shade400, size: 40),
                           const SizedBox(height: 12),
                           Text(_error!, textAlign: TextAlign.center, style: TextStyle(color: Colors.red.shade700)),
+                          const SizedBox(height: 12),
+                          TextButton.icon(
+                            onPressed: _search,
+                            icon: const Icon(Icons.refresh),
+                            label: Text('እንደገና ሞክር (Retry)', style: GoogleFonts.notoSansEthiopic()),
+                          ),
                         ],
                       ),
                     ),
@@ -151,9 +201,8 @@ class _VideoSearchScreenState extends State<VideoSearchScreen> {
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                   ),
-                                  onTap: () {
-                                    Navigator.pop(context, 'https://www.youtube.com/watch?v=${video.id}');
-                                  },
+                                  trailing: const Icon(Icons.more_vert),
+                                  onTap: () => _onVideoTapped(video),
                                 ),
                               );
                             },
